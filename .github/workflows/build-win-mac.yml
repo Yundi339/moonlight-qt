@@ -1,129 +1,62 @@
----
-name: Build - Windows and macOS
+name: Test cache retention on isolated snapshots
+on: workflow_dispatch
 permissions:
   contents: read
-
-on:
-  # 目前没有别的 workflow 调用这一份（发布走 build.yml），加上手动触发至少让它
-  # 可以被单独跑一次验证，而不是躺在仓库里永远不执行。
-  workflow_dispatch:
-    inputs:
-      ci_version:
-        description: Version override (leave blank to derive from Git tags)
-        required: false
-        type: string
-      native_arm:
-        description: Run the ARM64 tests on a native macOS 26 runner
-        type: boolean
-        default: false
-  workflow_call:
-    inputs:
-      ci_version:
-        required: true
-        type: string
-      native_arm:
-        type: boolean
-        default: false
-
+  pull-requests: read
+  actions: write
 jobs:
-  build-macos:
-    uses: ./.github/workflows/build-macos.yml
-    with:
-      ci_version: ${{ inputs.ci_version }}
-      fetch_depth: 0
-      qt_version: '6.11.3'
-      macos_runner: ${{ inputs.native_arm && 'macos-26' || 'macos-15-intel' }}
-      upload_symbols: true
-
-  build:
-    env:
-      CI_VERSION: ${{ inputs.ci_version }}
-      QT_VERSION: '6.12.1'
-    runs-on: windows-2022
-
+  prune:
+    if: github.ref == 'refs/heads/test/cache-pruning' && github.repository == 'Yundi339/moonlight-qt'
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
-          fetch-depth: 0
-
-      - name: Resolve artifact version
-        id: version
-        shell: pwsh
+          persist-credentials: false
+      - run: |
+          python3 -m unittest discover -s tests/ci_cache -v
+          echo test > cache-sample.txt
+      - uses: actions/cache/save@v4
+        with:
+          path: cache-sample.txt
+          key: ccache-linux-x86_64-${{ github.run_id }}1
+      - uses: actions/cache/save@v4
+        with:
+          path: cache-sample.txt
+          key: ccache-linux-x86_64-${{ github.run_id }}2
+      - name: Preview, prune only the test ID, verify the latest survives, and remove test data
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $version = python scripts/derive-version.py --field artifact
-          "version=$version" >> $env:GITHUB_OUTPUT
-
-      - name: Download dependencies (Windows)
-        run: powershell ./setup-deps.ps1
-
-      - name: Verify PyroWave runtime (Windows)
-        shell: pwsh
-        run: |
-          foreach ($arch in @('x64', 'arm64')) {
-            if (!(Test-Path "libs/windows/include/$arch/pyrowave/pyrowave.h")) { throw "Missing PyroWave header for $arch" }
-            if (!(Test-Path "libs/windows/lib/$arch/pyrowave-shared.lib")) { throw "Missing PyroWave import library for $arch" }
-            if (!(Test-Path "libs/windows/lib/$arch/libpyrowave-shared-101.dll")) { throw "Missing PyroWave ABI 101 runtime DLL for $arch" }
+          set -eu
+          prefix="ccache-linux-x86_64-$GITHUB_RUN_ID"
+          list() {
+            gh cache list --ref "$GITHUB_REF" --key "$prefix" --json id,key --sort created_at --order asc
           }
-
-      - name: Install Qt (x64)
-        uses: jdpurcell/install-qt-action@v5
-        with:
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_64
-          version: ${{ env.QT_VERSION }}
-          modules: 'qtmultimedia qtimageformats'
-          use-naqt: true
-          cache: true
-
-      - name: Build x64 binaries (Windows)
-        shell: cmd
-        run: |
-          set "PATH=%QT_ROOT_DIR%\bin;%GITHUB_WORKSPACE%\scripts;%PATH%"
-          call scripts\build-arch.bat Release x64
-
-      - name: Install Qt (arm64)
-        uses: jdpurcell/install-qt-action@v5
-        with:
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_arm64_cross_compiled
-          # The x64 host tools are already installed in the same Qt tree.
-          autodesktop: false
-          version: ${{ env.QT_VERSION }}
-          modules: 'qtmultimedia qtimageformats'
-          use-naqt: true
-          cache: true
-
-      - name: Build arm64 binaries (Windows)
-        shell: cmd
-        run: |
-          set "PATH=%QT_ROOT_DIR%\bin;%GITHUB_WORKSPACE%\scripts;%PATH%"
-          call scripts\build-arch.bat Release arm64
-
-      - name: Build Package
-        shell: cmd
-        run: scripts\generate-bundle.bat Release
-
-      - name: Upload Binaries (Windows x64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: Moonlight-VPlus-${{ runner.os }}-x64-${{ steps.version.outputs.version }}
-          path: build/deploy-x64-release/*
-          if-no-files-found: error
-
-      - name: Upload Binaries (Windows arm64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: Moonlight-VPlus-${{ runner.os }}-arm64-${{ steps.version.outputs.version }}
-          path: build/deploy-arm64-release/*
-          if-no-files-found: error
-
-      - name: Upload Symbols
-        uses: actions/upload-artifact@v6
-        with:
-          name: zDevDbgSyms-${{ runner.os }}-${{ steps.version.outputs.version }}
-          path: build/symbols-*/*.pdb
-          if-no-files-found: error
+          for i in {1..10}; do
+            items=$(list)
+            if [[ $(jq length <<< "$items") == 2 ]]; then break; fi
+            sleep 3
+          done
+          jq -e --arg p "$prefix" 'map(.key) == [$p+"1", $p+"2"]' <<< "$items"
+          old=$(jq '.[0].id' <<< "$items")
+          new=$(jq '.[1].id' <<< "$items")
+          export OLD_ID="$old"
+          python3 scripts/ci/prune_compiler_caches.py | tee plan.txt
+          grep -Fx "$old $GITHUB_REF ${prefix}1" plan.txt
+          [[ $(list | jq length) == 2 ]]
+          # Guard the destructive call by the exact fixture ID, even if other caches change.
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          src = Path("scripts/ci/prune_compiler_caches.py").read_text()
+          assert src.count("if args.apply:") == 1
+          src = src.replace("if args.apply:", 'if args.apply and cache_id == int(os.environ["OLD_ID"]):')
+          sys.argv.append("--apply")
+          exec(compile(src, "prune_compiler_caches.py", "exec"))
+          PY
+          for i in {1..10}; do
+            if [[ $(list | jq length) == 1 ]]; then break; fi
+            sleep 3
+          done
+          list | jq -e --argjson id "$new" 'map(.id) == [$id]'
+          gh cache delete "$new"
