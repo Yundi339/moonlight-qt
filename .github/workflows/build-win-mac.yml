@@ -1,129 +1,34 @@
----
-name: Build - Windows and macOS
+name: EasyTier Windows ARM64 link check
+on:
+  workflow_dispatch:
 permissions:
   contents: read
-
-on:
-  # 目前没有别的 workflow 调用这一份（发布走 build.yml），加上手动触发至少让它
-  # 可以被单独跑一次验证，而不是躺在仓库里永远不执行。
-  workflow_dispatch:
-    inputs:
-      ci_version:
-        description: Version override (leave blank to derive from Git tags)
-        required: false
-        type: string
-      native_arm:
-        description: Run the ARM64 tests on a native macOS 26 runner
-        type: boolean
-        default: false
-  workflow_call:
-    inputs:
-      ci_version:
-        required: true
-        type: string
-      native_arm:
-        type: boolean
-        default: false
-
 jobs:
-  build-macos:
-    uses: ./.github/workflows/build-macos.yml
-    with:
-      ci_version: ${{ inputs.ci_version }}
-      fetch_depth: 0
-      qt_version: '6.11.3'
-      macos_runner: ${{ inputs.native_arm && 'macos-26' || 'macos-15-intel' }}
-      upload_symbols: true
-
-  build:
-    env:
-      CI_VERSION: ${{ inputs.ci_version }}
-      QT_VERSION: '6.12.1'
+  arm64:
     runs-on: windows-2022
-
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
-          fetch-depth: 0
-
-      - name: Resolve artifact version
-        id: version
-        shell: pwsh
-        run: |
-          $version = python scripts/derive-version.py --field artifact
-          "version=$version" >> $env:GITHUB_OUTPUT
-
-      - name: Download dependencies (Windows)
-        run: powershell ./setup-deps.ps1
-
-      - name: Verify PyroWave runtime (Windows)
-        shell: pwsh
-        run: |
-          foreach ($arch in @('x64', 'arm64')) {
-            if (!(Test-Path "libs/windows/include/$arch/pyrowave/pyrowave.h")) { throw "Missing PyroWave header for $arch" }
-            if (!(Test-Path "libs/windows/lib/$arch/pyrowave-shared.lib")) { throw "Missing PyroWave import library for $arch" }
-            if (!(Test-Path "libs/windows/lib/$arch/libpyrowave-shared-101.dll")) { throw "Missing PyroWave ABI 101 runtime DLL for $arch" }
-          }
-
-      - name: Install Qt (x64)
-        uses: jdpurcell/install-qt-action@v5
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows
         with:
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_64
-          version: ${{ env.QT_VERSION }}
-          modules: 'qtmultimedia qtimageformats'
-          use-naqt: true
-          cache: true
-
-      - name: Build x64 binaries (Windows)
+          arch: arm64
+      - name: Cross-link EasyTier and check the runtime
         shell: cmd
         run: |
+          for /f "usebackq delims=" %%i in (`scripts\vswhere.exe -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm64
+          if errorlevel 1 exit /b 1
           set "PATH=%QT_ROOT_DIR%\bin;%GITHUB_WORKSPACE%\scripts;%PATH%"
-          call scripts\build-arch.bat Release x64
-
-      - name: Install Qt (arm64)
-        uses: jdpurcell/install-qt-action@v5
-        with:
-          host: windows
-          target: desktop
-          arch: win64_msvc2022_arm64_cross_compiled
-          # The x64 host tools are already installed in the same Qt tree.
-          autodesktop: false
-          version: ${{ env.QT_VERSION }}
-          modules: 'qtmultimedia qtimageformats'
-          use-naqt: true
-          cache: true
-
-      - name: Build arm64 binaries (Windows)
-        shell: cmd
-        run: |
-          set "PATH=%QT_ROOT_DIR%\bin;%GITHUB_WORKSPACE%\scripts;%PATH%"
-          call scripts\build-arch.bat Release arm64
-
-      - name: Build Package
-        shell: cmd
-        run: scripts\generate-bundle.bat Release
-
-      - name: Upload Binaries (Windows x64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: Moonlight-VPlus-${{ runner.os }}-x64-${{ steps.version.outputs.version }}
-          path: build/deploy-x64-release/*
-          if-no-files-found: error
-
-      - name: Upload Binaries (Windows arm64)
-        uses: actions/upload-artifact@v6
-        with:
-          name: Moonlight-VPlus-${{ runner.os }}-arm64-${{ steps.version.outputs.version }}
-          path: build/deploy-arm64-release/*
-          if-no-files-found: error
-
-      - name: Upload Symbols
-        uses: actions/upload-artifact@v6
-        with:
-          name: zDevDbgSyms-${{ runner.os }}-${{ steps.version.outputs.version }}
-          path: build/symbols-*/*.pdb
-          if-no-files-found: error
+          set "CL=/utf-8 /permissive-"
+          cd tests\easytier_protocol
+          if exist "%QT_ROOT_DIR%\bin\qmake.bat" (
+            call "%QT_ROOT_DIR%\bin\qmake.bat" easytier_protocol.pro
+          ) else (
+            call "%QT_ROOT_DIR%\bin\host-qmake.bat" easytier_protocol.pro
+          )
+          if errorlevel 1 exit /b 1
+          jom release
+          if errorlevel 1 exit /b 1
+          dumpbin /headers release\easytier_protocol.exe | findstr /i "AA64" || exit /b 1
+          dumpbin /headers release\libcrypto-3-arm64.dll | findstr /i "AA64" || exit /b 1
+          dumpbin /dependents release\easytier_protocol.exe | findstr /i "libcrypto-3-arm64.dll" || exit /b 1
